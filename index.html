@@ -968,6 +968,8 @@ body{margin:0;background:var(--color-bg);color:var(--color-fg);font-family:var(-
 // ---------- Moteur de la page (remplace celui de Claude) ----------
 // Les chiffres Planity sont dans la page ; les saisies de votre père sont gardées dans ce navigateur (localStorage).
 window.STORE_KEY = 'berdone-tableau-de-bord-v1';
+// Adresse du script Google qui enregistre les saisies dans le Google Sheet (vide = saisies dans ce navigateur seulement)
+window.SAISIES_EN_LIGNE = '';
 window.dash = (() => {
   const files = {};      // id -> lignes du fichier CSV
   const calcs = {};      // id -> {inputs, fn}
@@ -1014,6 +1016,7 @@ window.dash = (() => {
     all[col][path.slice(i + 1)] = row;
     writeAll(all);
     redraw();
+    if (window.SYNC) window.SYNC.marquer([path]);
   }
   return {
     addCsv, data, redraw, setDoc, readAll, writeAll,
@@ -2480,6 +2483,98 @@ dash.draw('ch-avis', (el) => {
 });
 
 </script>
+<style>
+#sync-badge{position:fixed;right:12px;bottom:12px;z-index:50;padding:6px 12px;border-radius:999px;font:13px var(--font-anthropic-sans);background:var(--color-panel);border:1px solid var(--color-border-line);box-shadow:0 2px 8px rgba(0,0,0,.08);cursor:default}
+#sync-badge.ok{color:var(--color-ok)}#sync-badge.warn{color:var(--color-warn)}#sync-badge.bad{color:var(--color-bad);cursor:pointer}
+</style>
+<script>
+// ---------- Enregistrement en ligne (Google Sheet) ----------
+// Chaque saisie est gardée dans ce navigateur puis envoyée au Google Sheet.
+// Si l'envoi échoue (pas de réseau), elle reste « en attente » et repart automatiquement.
+window.SYNC = (() => {
+  const URL_ = window.SAISIES_EN_LIGNE;
+  if (!URL_) return null;
+  const K_ATT = window.STORE_KEY + '-en-attente';
+  const K_PIN = window.STORE_KEY + '-code';
+  const badge = document.createElement('div');
+  badge.id = 'sync-badge';
+  document.body.appendChild(badge);
+  const etat = (cls, txt) => { badge.className = cls; badge.textContent = txt; };
+  const attente = () => { try { return JSON.parse(localStorage.getItem(K_ATT) || '[]'); } catch (e) { return []; } };
+  const setAttente = (a) => localStorage.setItem(K_ATT, JSON.stringify([...new Set(a)]));
+  let enCours = false, relance = false;
+  const lire = (path) => {
+    const i = path.lastIndexOf('/');
+    const col = dash.readAll()[path.slice(0, i)] || {};
+    return col[path.slice(i + 1)];
+  };
+  async function envoyer() {
+    if (enCours) { relance = true; return; }
+    const paths = attente();
+    if (!paths.length) { etat('ok', '✓ Saisies enregistrées en ligne'); return; }
+    let pin = localStorage.getItem(K_PIN);
+    if (!pin) {
+      pin = (window.prompt('Code pour enregistrer les saisies en ligne (demandé une seule fois sur cet appareil) :') || '').trim();
+      if (!pin) { etat('bad', '⚠ Pas envoyé en ligne : code manquant (cliquer ici)'); return; }
+    }
+    enCours = true;
+    etat('warn', 'Envoi en ligne…');
+    try {
+      const r = await fetch(URL_, {method: 'POST', body: JSON.stringify({pin, items: paths.map((path) => ({path, row: lire(path) || {}}))})});
+      const j = await r.json();
+      if (j.ok) {
+        localStorage.setItem(K_PIN, pin);
+        setAttente(attente().filter((p) => !paths.includes(p)));
+        etat('ok', '✓ Saisies enregistrées en ligne');
+      } else if (j.erreur === 'pin') {
+        localStorage.removeItem(K_PIN);
+        etat('bad', '⚠ Code incorrect : pas envoyé en ligne (cliquer ici)');
+      } else throw new Error(j.erreur);
+    } catch (e) {
+      etat('warn', '⏳ Gardé sur cet appareil, envoi en ligne dès que possible');
+    } finally {
+      enCours = false;
+      if (relance) { relance = false; envoyer(); }
+    }
+  }
+  function marquer(paths) { setAttente([...attente(), ...paths]); envoyer(); }
+  function tout() {
+    const all = dash.readAll(), paths = [];
+    Object.keys(all).forEach((col) => Object.keys(all[col] || {}).forEach((id) => paths.push(col + '/' + id)));
+    return paths;
+  }
+  async function charger() {
+    etat('warn', 'Chargement des saisies en ligne…');
+    try {
+      const r = await fetch(URL_);
+      const j = await r.json();
+      if (!j.ok) throw new Error();
+      const local = dash.readAll(), att = new Set(attente()), fusion = {};
+      Object.keys(j.data || {}).forEach((col) => { fusion[col] = {...j.data[col]}; });
+      // Les saisies de cet appareil absentes en ligne, ou pas encore envoyées, sont gardées puis envoyées
+      Object.keys(local).forEach((col) => Object.keys(local[col] || {}).forEach((id) => {
+        const p = col + '/' + id;
+        if (att.has(p) || !(fusion[col] && id in fusion[col])) {
+          fusion[col] = fusion[col] || {};
+          fusion[col][id] = local[col][id];
+          att.add(p);
+        }
+      }));
+      dash.writeAll(fusion);
+      setAttente([...att]);
+      dash.redraw();
+      envoyer();
+    } catch (e) {
+      etat('warn', '⏳ Hors ligne : saisies de cet appareil affichées');
+    }
+  }
+  badge.addEventListener('click', () => { if (badge.classList.contains('bad')) envoyer(); });
+  window.addEventListener('online', envoyer);
+  setInterval(() => { if (attente().length) envoyer(); }, 60000);
+  return {charger, marquer, tout};
+})();
+
+</script>
 <script>
 // ---------- Démarrage, sauvegarde et rechargement ----------
 (() => {
@@ -2505,11 +2600,21 @@ dash.draw('ch-avis', (el) => {
       if (!j || j.app !== 'berdone-tableau-de-bord' || typeof j.saisies !== 'object') throw new Error();
       dash.writeAll(j.saisies);
       dash.redraw();
+      if (window.SYNC) window.SYNC.marquer(window.SYNC.tout());
       say('Sauvegarde du ' + new Date(j.date).toLocaleDateString('fr-FR') + ' rechargée.');
     } catch (e) { say('Ce fichier n’est pas une sauvegarde de ce tableau de bord.'); }
     inp.value = '';
   });
+  if (window.SYNC) {
+    // Textes adaptés : les saisies sont enregistrées en ligne
+    const li = [...document.querySelectorAll('li')].find((l) => /Vos saisies restent dans ce navigateur/.test(l.textContent));
+    if (li) li.innerHTML = '<b>Vos saisies sont enregistrées en ligne</b> (dans un Google Sheet) et se retrouvent sur tous vos appareils. Le premier enregistrement sur un appareil demande un code. En bas à droite, un badge indique si tout est bien envoyé.';
+    const p = document.querySelector('#carte-sauvegarde p');
+    if (p) p.textContent = 'Les mois saisis et les statuts des actions, des deux salons, sont enregistrés en ligne automatiquement. La sauvegarde en fichier reste possible en secours.';
+    document.querySelectorAll('.pil-unsaved').forEach((q) => { q.textContent = 'Pas enregistré : ce navigateur bloque l’enregistrement (navigation privée ?).'; });
+  }
   dash.redraw();
+  if (window.SYNC) window.SYNC.charger();
   let w = window.innerWidth, timer;
   window.addEventListener('resize', () => {
     if (window.innerWidth === w) return;
